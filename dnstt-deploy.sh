@@ -32,32 +32,99 @@ SCRIPT_INSTALL_PATH="/usr/local/bin/dnstt-deploy"
 # Global variable to track if update is available
 UPDATE_AVAILABLE=false
 
+# Offline mode flag - when true, no downloads or installations are performed
+OFFLINE_MODE=false
+
+# Function to parse command line arguments
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --offline)
+                OFFLINE_MODE=true
+                print_status "Running in OFFLINE mode - no downloads or installations will be performed"
+                shift
+                ;;
+            -h|--help)
+                echo "Usage: $0 [OPTIONS]"
+                echo ""
+                echo "Options:"
+                echo "  --offline    Run in offline mode (no downloads or installations)"
+                echo "  -h, --help   Show this help message"
+                exit 0
+                ;;
+            *)
+                print_warning "Unknown option: $1"
+                shift
+                ;;
+        esac
+    done
+}
+
+# Helper: Get SHA256 checksum of a file
+get_file_checksum() {
+    sha256sum "$1" | cut -d' ' -f1
+}
+
+# Helper: Get primary network interface
+get_primary_interface() {
+    local interface
+    interface=$(ip route | grep default | awk '{print $5}' | head -1)
+    if [[ -z "$interface" ]]; then
+        interface=$(ip link show | grep -E "^[0-9]+: (eth|ens|enp)" | head -1 | cut -d':' -f2 | awk '{print $1}')
+        if [[ -z "$interface" ]]; then
+            interface="eth0"
+        fi
+    fi
+    echo "$interface"
+}
+
+# Helper: Set ownership and permissions on key files
+set_key_permissions() {
+    local privkey="$1"
+    local pubkey="$2"
+    chown "$DNSTT_USER":"$DNSTT_USER" "$privkey" "$pubkey"
+    chmod 600 "$privkey"
+    chmod 644 "$pubkey"
+}
+
+# Helper: Print SOCKS proxy information
+print_socks_info() {
+    local header_color="${1:-\033[0;34m}"  # Default to blue
+    local text_color="${2:-\033[1;33m}"    # Default to yellow
+    local reset='\033[0m'
+    echo ""
+    echo -e "${header_color}SOCKS Proxy Information:${reset}"
+    echo -e "SOCKS proxy is running on ${text_color}127.0.0.1:1080${reset}"
+    echo -e "${header_color}Dante service commands:${reset}"
+    echo -e "  Status:  ${text_color}systemctl status danted${reset}"
+    echo -e "  Stop:    ${text_color}systemctl stop danted${reset}"
+    echo -e "  Start:   ${text_color}systemctl start danted${reset}"
+    echo -e "  Logs:    ${text_color}journalctl -u danted -f${reset}"
+}
+
 # Function to install/update the script itself
 install_script() {
+    # Skip in offline mode
+    if [ "$OFFLINE_MODE" = true ]; then
+        print_status "Skipping script installation in offline mode"
+        return 0
+    fi
+
     print_status "Installing/updating dnstt-deploy script..."
 
     # Download the latest version
     local temp_script="/tmp/dnstt-deploy-new.sh"
     curl -Ls "$SCRIPT_URL" -o "$temp_script"
-
-    # Make it executable
     chmod +x "$temp_script"
 
     # Check if we're updating an existing installation
     if [ -f "$SCRIPT_INSTALL_PATH" ]; then
-        # Compare checksums to see if update is needed
-        local current_checksum
-        local new_checksum
-        current_checksum=$(sha256sum "$SCRIPT_INSTALL_PATH" | cut -d' ' -f1)
-        new_checksum=$(sha256sum "$temp_script" | cut -d' ' -f1)
-
-        if [ "$current_checksum" = "$new_checksum" ]; then
+        if [ "$(get_file_checksum "$SCRIPT_INSTALL_PATH")" = "$(get_file_checksum "$temp_script")" ]; then
             print_status "Script is already up to date"
             rm "$temp_script"
             return 0
-        else
-            print_status "Updating existing script installation..."
         fi
+        print_status "Updating existing script installation..."
     else
         print_status "Installing script for the first time..."
     fi
@@ -72,6 +139,12 @@ install_script() {
 
 # Function to handle manual update
 update_script() {
+    # Skip in offline mode
+    if [ "$OFFLINE_MODE" = true ]; then
+        print_warning "Cannot update script in offline mode"
+        return 1
+    fi
+
     print_status "Checking for script updates..."
 
     local temp_script="/tmp/dnstt-deploy-latest.sh"
@@ -80,12 +153,7 @@ update_script() {
         return 1
     fi
 
-    local current_checksum
-    local latest_checksum
-    current_checksum=$(sha256sum "$SCRIPT_INSTALL_PATH" | cut -d' ' -f1)
-    latest_checksum=$(sha256sum "$temp_script" | cut -d' ' -f1)
-
-    if [ "$current_checksum" = "$latest_checksum" ]; then
+    if [ "$(get_file_checksum "$SCRIPT_INSTALL_PATH")" = "$(get_file_checksum "$temp_script")" ]; then
         print_status "You are already running the latest version"
         rm "$temp_script"
         return 0
@@ -120,9 +188,10 @@ show_menu() {
     echo "3) Check service status"
     echo "4) View service logs"
     echo "5) Show configuration info"
+    echo "6) Show iptables statistics"
     echo "0) Exit"
     echo ""
-    print_question "Please select an option (0-5): "
+    print_question "Please select an option (0-6): "
 }
 
 # Function to handle menu selection
@@ -155,12 +224,15 @@ handle_menu() {
             5)
                 show_configuration_info
                 ;;
+            6)
+                show_iptables_stats
+                ;;
             0)
                 print_status "Goodbye!"
                 exit 0
                 ;;
             *)
-                print_error "Invalid choice. Please enter 0-5."
+                print_error "Invalid choice. Please enter 0-6."
                 ;;
         esac
 
@@ -199,7 +271,7 @@ show_configuration_info() {
 
     echo ""
     echo -e "${BLUE}Configuration Details:${NC}"
-    echo -e "  Nameserver subdomain: ${YELLOW}$NS_SUBDOMAIN${NC}"
+    echo -e "  Domains: ${YELLOW}$NS_DOMAINS${NC}"
     echo -e "  MTU: ${YELLOW}$MTU_VALUE${NC}"
     echo -e "  Tunnel mode: ${YELLOW}$TUNNEL_MODE${NC}"
     echo -e "  Service user: ${YELLOW}$DNSTT_USER${NC}"
@@ -225,31 +297,25 @@ show_configuration_info() {
 
     # Show SOCKS info if applicable
     if [ "$TUNNEL_MODE" = "socks" ]; then
-        echo ""
-        echo -e "${BLUE}SOCKS Proxy Information:${NC}"
-        echo -e "SOCKS proxy is running on ${YELLOW}127.0.0.1:1080${NC}"
-        echo -e "${BLUE}Dante service commands:${NC}"
-        echo -e "  Status:  ${YELLOW}systemctl status danted${NC}"
-        echo -e "  Stop:    ${YELLOW}systemctl stop danted${NC}"
-        echo -e "  Start:   ${YELLOW}systemctl start danted${NC}"
-        echo -e "  Logs:    ${YELLOW}journalctl -u danted -f${NC}"
+        print_socks_info "$BLUE" "$YELLOW"
     fi
 
     echo ""
 }
 check_for_updates() {
+    # Skip in offline mode
+    if [ "$OFFLINE_MODE" = true ]; then
+        print_status "Skipping update check in offline mode"
+        return 0
+    fi
+
     # Only check for updates if we're running from the installed location
     if [ "$0" = "$SCRIPT_INSTALL_PATH" ]; then
         print_status "Checking for script updates..."
 
         local temp_script="/tmp/dnstt-deploy-latest.sh"
         if curl -Ls "$SCRIPT_URL" -o "$temp_script" 2>/dev/null; then
-            local current_checksum
-            local latest_checksum
-            current_checksum=$(sha256sum "$SCRIPT_INSTALL_PATH" | cut -d' ' -f1)
-            latest_checksum=$(sha256sum "$temp_script" | cut -d' ' -f1)
-
-            if [ "$current_checksum" != "$latest_checksum" ]; then
+            if [ "$(get_file_checksum "$SCRIPT_INSTALL_PATH")" != "$(get_file_checksum "$temp_script")" ]; then
                 UPDATE_AVAILABLE=true
                 print_warning "New version available! Use menu option 2 to update."
             else
@@ -282,7 +348,7 @@ save_config() {
 # dnstt Server Configuration
 # Generated on $(date)
 
-NS_SUBDOMAIN="$NS_SUBDOMAIN"
+NS_DOMAINS="$NS_DOMAINS"
 MTU_VALUE="$MTU_VALUE"
 TUNNEL_MODE="$TUNNEL_MODE"
 PRIVATE_KEY_FILE="$PRIVATE_KEY_FILE"
@@ -327,7 +393,7 @@ print_success_box() {
 
     # Configuration Details
     echo -e "${header_color}Configuration Details:${reset}"
-    echo -e "  ${text_color}Nameserver subdomain: $NS_SUBDOMAIN${reset}"
+    echo -e "  ${text_color}Domains: $NS_DOMAINS${reset}"
     echo -e "  ${text_color}MTU: $MTU_VALUE${reset}"
     echo -e "  ${text_color}Tunnel mode: $TUNNEL_MODE${reset}"
     echo -e "  ${text_color}Service user: $DNSTT_USER${reset}"
@@ -355,14 +421,7 @@ print_success_box() {
 
     # SOCKS info if applicable
     if [ "$TUNNEL_MODE" = "socks" ]; then
-        echo ""
-        echo -e "${header_color}SOCKS Proxy Information:${reset}"
-        echo -e "${text_color}SOCKS proxy is running on 127.0.0.1:1080${reset}"
-        echo -e "${text_color}Dante service commands:${reset}"
-        echo -e "  ${text_color}Status:  systemctl status danted${reset}"
-        echo -e "  ${text_color}Stop:    systemctl stop danted${reset}"
-        echo -e "  ${text_color}Start:   systemctl start danted${reset}"
-        echo -e "  ${text_color}Logs:    journalctl -u danted -f${reset}"
+        print_socks_info "$header_color" "$text_color"
     fi
 
     # Bottom border
@@ -371,19 +430,7 @@ print_success_box() {
     echo ""
 }
 
-# Function to print info lines without [INFO] prefix for final display
-print_info_line() {
-    local text_color='\033[1;37m'    # Bright white
-    local reset='\033[0m'
-    echo -e "${text_color}$1${reset}"
-}
 
-# Function to print section headers in final display
-print_section_header() {
-    local header_color='\033[1;36m'  # Bright cyan
-    local reset='\033[0m'
-    echo -e "${header_color}$1${reset}"
-}
 
 # Function to detect OS and package manager
 detect_os() {
@@ -440,7 +487,14 @@ detect_arch() {
 check_required_tools() {
     print_status "Checking required tools..."
 
-    local required_tools=("curl")
+    # In offline mode, just require curl (for non-network operations) and iptables
+    local required_tools=("iptables")
+    
+    # Only require curl in online mode
+    if [ "$OFFLINE_MODE" != true ]; then
+        required_tools+=("curl")
+    fi
+
     local missing_tools=()
 
     # Check which tools are missing
@@ -450,9 +504,11 @@ check_required_tools() {
         fi
     done
 
-    # Check for iptables separately since it might need special handling
-    if ! command -v "iptables" &> /dev/null; then
-        missing_tools+=("iptables")
+    if [ "$OFFLINE_MODE" = true ]; then
+        if [ ${#missing_tools[@]} -gt 0 ]; then
+            print_error "Required tools not found in offline mode: ${missing_tools[*]}"
+            exit 1
+        fi
     fi
 
     if [ ${#missing_tools[@]} -gt 0 ]; then
@@ -560,35 +616,35 @@ install_dependencies() {
 # Function to get user input
 get_user_input() {
     # Load existing configuration if available
-    local existing_domain=""
+    local existing_domains=""
     local existing_mtu=""
     local existing_mode=""
 
     if load_existing_config; then
-        existing_domain="$NS_SUBDOMAIN"
+        existing_domains="$NS_DOMAINS"
         existing_mtu="$MTU_VALUE"
         existing_mode="$TUNNEL_MODE"
-        print_status "Found existing configuration for domain: $existing_domain"
+        print_status "Found existing configuration for domains: $existing_domains"
     fi
 
-    # Get nameserver subdomain
+    # Get domains (comma-separated)
     while true; do
-        if [[ -n "$existing_domain" ]]; then
-            print_question "Enter the nameserver subdomain (current: $existing_domain): "
+        if [[ -n "$existing_domains" ]]; then
+            print_question "Enter domains, comma-separated (current: $existing_domains): "
         else
-            print_question "Enter the nameserver subdomain (e.g., t.example.com): "
+            print_question "Enter domains, comma-separated (e.g., t.example.com,d.example.org): "
         fi
-        read -r NS_SUBDOMAIN
+        read -r NS_DOMAINS
 
-        # Use existing domain if user just presses enter
-        if [[ -z "$NS_SUBDOMAIN" && -n "$existing_domain" ]]; then
-            NS_SUBDOMAIN="$existing_domain"
+        # Use existing domains if user just presses enter
+        if [[ -z "$NS_DOMAINS" && -n "$existing_domains" ]]; then
+            NS_DOMAINS="$existing_domains"
         fi
 
-        if [[ -n "$NS_SUBDOMAIN" ]]; then
+        if [[ -n "$NS_DOMAINS" ]]; then
             break
         else
-            print_error "Please enter a valid subdomain"
+            print_error "Please enter at least one valid domain"
         fi
     done
 
@@ -649,7 +705,7 @@ get_user_input() {
     done
 
     print_status "Configuration:"
-    print_status "  Nameserver subdomain: $NS_SUBDOMAIN"
+    print_status "  Domains: $NS_DOMAINS"
     print_status "  MTU: $MTU_VALUE"
     print_status "  Tunnel mode: $TUNNEL_MODE"
 }
@@ -663,6 +719,15 @@ download_dnstt_server() {
     if [ -f "$filepath" ]; then
         print_status "dnstt-server already exists at $filepath"
         return 0
+    fi
+
+    # In offline mode, error if dnstt-server doesn't exist
+    if [ "$OFFLINE_MODE" = true ]; then
+        print_error "dnstt-server binary not found at $filepath"
+        print_error "In offline mode, cannot download binaries."
+        print_error "Please download dnstt-server manually from ${DNSTT_BASE_URL}/$filename"
+        print_error "and place it at $filepath"
+        exit 1
     fi
 
     print_status "Downloading dnstt-server..."
@@ -730,41 +795,95 @@ create_dnstt_user() {
     chmod 750 "$CONFIG_DIR"
 }
 
+# Function to get next incremental key number
+get_next_key_number() {
+    local max_num=0
+    local pattern="${CONFIG_DIR}/server_*.key"
+    
+    for keyfile in $pattern; do
+        if [[ -f "$keyfile" ]]; then
+            local basename
+            basename=$(basename "$keyfile" .key)
+            local num
+            num=$(echo "$basename" | sed 's/server_//')
+            if [[ "$num" =~ ^[0-9]+$ ]] && [[ $num -gt $max_num ]]; then
+                max_num=$num
+            fi
+        fi
+    done
+    
+    printf "%03d" $((max_num + 1))
+}
+
 # Function to generate keys
 generate_keys() {
-    # Generate key file names based on subdomain
-    local key_prefix
-    # shellcheck disable=SC2001
-    key_prefix=$(echo "$NS_SUBDOMAIN" | sed 's/\./_/g')
-    PRIVATE_KEY_FILE="${CONFIG_DIR}/${key_prefix}_server.key"
-    PUBLIC_KEY_FILE="${CONFIG_DIR}/${key_prefix}_server.pub"
+    # Generate key file names with incremental numbering
+    local key_number
+    key_number=$(get_next_key_number)
+    PRIVATE_KEY_FILE="${CONFIG_DIR}/server_${key_number}.key"
+    PUBLIC_KEY_FILE="${CONFIG_DIR}/server_${key_number}.pub"
 
-    # Check if keys already exist for this domain
-    if [[ -f "$PRIVATE_KEY_FILE" && -f "$PUBLIC_KEY_FILE" ]]; then
-        print_status "Found existing keys for domain: $NS_SUBDOMAIN"
+    # Check if keys already exist from config
+    if [[ -n "$PRIVATE_KEY_FILE" && -f "$PRIVATE_KEY_FILE" && -f "$PUBLIC_KEY_FILE" ]]; then
+        print_status "Found existing keys for domains: $NS_DOMAINS"
         print_status "  Private key: $PRIVATE_KEY_FILE"
         print_status "  Public key: $PUBLIC_KEY_FILE"
 
         # Verify key ownership and permissions
-        chown "$DNSTT_USER":"$DNSTT_USER" "$PRIVATE_KEY_FILE" "$PUBLIC_KEY_FILE"
-        chmod 600 "$PRIVATE_KEY_FILE"
-        chmod 644 "$PUBLIC_KEY_FILE"
+        set_key_permissions "$PRIVATE_KEY_FILE" "$PUBLIC_KEY_FILE"
 
         print_status "Using existing keys (verified ownership and permissions)"
     else
-        print_status "Generating new keys for domain: $NS_SUBDOMAIN"
+        # Ask if user has predefined keys
+        print_question "Do you have predefined public and private keys? (y/n): "
+        read -r has_keys
 
-        # Generate keys (run as root, then change ownership)
-        dnstt-server -gen-key -privkey-file "$PRIVATE_KEY_FILE" -pubkey-file "$PUBLIC_KEY_FILE"
+        if [[ "$has_keys" =~ ^[Yy]$ ]]; then
+            # Get private key content
+            echo ""
+            print_status "Please paste the private key content (single line):"
+            print_question "Private key: "
+            read -r private_key_content
 
-        # Set proper ownership and permissions
-        chown "$DNSTT_USER":"$DNSTT_USER" "$PRIVATE_KEY_FILE" "$PUBLIC_KEY_FILE"
-        chmod 600 "$PRIVATE_KEY_FILE"
-        chmod 644 "$PUBLIC_KEY_FILE"
+            while [[ -z "$private_key_content" ]]; do
+                print_error "Private key is required"
+                print_question "Private key: "
+                read -r private_key_content
+            done
 
-        print_status "New keys generated:"
-        print_status "  Private key: $PRIVATE_KEY_FILE"
-        print_status "  Public key: $PUBLIC_KEY_FILE"
+            # Get public key content
+            print_question "Public key: "
+            read -r public_key_content
+
+            while [[ -z "$public_key_content" ]]; do
+                print_error "Public key is required"
+                print_question "Public key: "
+                read -r public_key_content
+            done
+
+            # Save keys to files
+            echo "$private_key_content" > "$PRIVATE_KEY_FILE"
+            echo "$public_key_content" > "$PUBLIC_KEY_FILE"
+
+            # Set proper ownership and permissions
+            set_key_permissions "$PRIVATE_KEY_FILE" "$PUBLIC_KEY_FILE"
+
+            print_status "Predefined keys saved:"
+            print_status "  Private key: $PRIVATE_KEY_FILE"
+            print_status "  Public key: $PUBLIC_KEY_FILE"
+        else
+            print_status "Generating new keys for domains: $NS_DOMAINS"
+
+            # Generate keys (run as root, then change ownership)
+            dnstt-server -gen-key -privkey-file "$PRIVATE_KEY_FILE" -pubkey-file "$PUBLIC_KEY_FILE"
+
+            # Set proper ownership and permissions
+            set_key_permissions "$PRIVATE_KEY_FILE" "$PUBLIC_KEY_FILE"
+
+            print_status "New keys generated:"
+            print_status "  Private key: $PRIVATE_KEY_FILE"
+            print_status "  Public key: $PUBLIC_KEY_FILE"
+        fi
     fi
 
     # Always display public key content
@@ -784,31 +903,32 @@ configure_iptables() {
 
     # Get the primary network interface
     local interface
-    interface=$(ip route | grep default | awk '{print $5}' | head -1)
-    if [[ -z "$interface" ]]; then
-        # Try alternative method to get interface
-        interface=$(ip link show | grep -E "^[0-9]+: (eth|ens|enp)" | head -1 | cut -d':' -f2 | awk '{print $1}')
-        if [[ -z "$interface" ]]; then
-            interface="eth0"  # fallback
-            print_warning "Could not detect network interface, using eth0 as fallback"
-        else
-            print_status "Detected network interface: $interface"
-        fi
-    else
-        print_status "Using network interface: $interface"
-    fi
+    interface=$(get_primary_interface)
+    print_status "Using network interface: $interface"
 
-    # IPv4 rules
+    # IPv4 rules - check if rule exists before adding
     print_status "Setting up IPv4 iptables rules..."
 
-    if ! iptables -I INPUT -p udp --dport "$DNSTT_PORT" -j ACCEPT; then
-        print_error "Failed to add IPv4 INPUT rule"
-        exit 1
+    # Check and add INPUT rule
+    if iptables -C INPUT -p udp --dport "$DNSTT_PORT" -j ACCEPT 2>/dev/null; then
+        print_status "IPv4 INPUT rule already exists, skipping"
+    else
+        if ! iptables -I INPUT -p udp --dport "$DNSTT_PORT" -j ACCEPT; then
+            print_error "Failed to add IPv4 INPUT rule"
+            exit 1
+        fi
+        print_status "IPv4 INPUT rule added"
     fi
 
-    if ! iptables -t nat -I PREROUTING -i "$interface" -p udp --dport 53 -j REDIRECT --to-ports "$DNSTT_PORT"; then
-        print_error "Failed to add IPv4 NAT rule"
-        exit 1
+    # Check and add NAT PREROUTING rule
+    if iptables -t nat -C PREROUTING -i "$interface" -p udp --dport 53 -j REDIRECT --to-ports "$DNSTT_PORT" 2>/dev/null; then
+        print_status "IPv4 NAT rule already exists, skipping"
+    else
+        if ! iptables -t nat -I PREROUTING -i "$interface" -p udp --dport 53 -j REDIRECT --to-ports "$DNSTT_PORT"; then
+            print_error "Failed to add IPv4 NAT rule"
+            exit 1
+        fi
+        print_status "IPv4 NAT rule added"
     fi
 
     print_status "IPv4 iptables rules configured successfully"
@@ -817,13 +937,19 @@ configure_iptables() {
     if command -v ip6tables &> /dev/null && [ -f /proc/net/if_inet6 ]; then
         print_status "Setting up IPv6 iptables rules..."
 
-        if ip6tables -I INPUT -p udp --dport "$DNSTT_PORT" -j ACCEPT 2>/dev/null; then
+        # Check and add IPv6 INPUT rule
+        if ip6tables -C INPUT -p udp --dport "$DNSTT_PORT" -j ACCEPT 2>/dev/null; then
+            print_status "IPv6 INPUT rule already exists, skipping"
+        elif ip6tables -I INPUT -p udp --dport "$DNSTT_PORT" -j ACCEPT 2>/dev/null; then
             print_status "IPv6 INPUT rule added successfully"
         else
             print_warning "Failed to add IPv6 INPUT rule (IPv6 might not be fully configured)"
         fi
 
-        if ip6tables -t nat -I PREROUTING -i "$interface" -p udp --dport 53 -j REDIRECT --to-ports "$DNSTT_PORT" 2>/dev/null; then
+        # Check and add IPv6 NAT PREROUTING rule
+        if ip6tables -t nat -C PREROUTING -i "$interface" -p udp --dport 53 -j REDIRECT --to-ports "$DNSTT_PORT" 2>/dev/null; then
+            print_status "IPv6 NAT rule already exists, skipping"
+        elif ip6tables -t nat -I PREROUTING -i "$interface" -p udp --dport 53 -j REDIRECT --to-ports "$DNSTT_PORT" 2>/dev/null; then
             print_status "IPv6 NAT rule added successfully"
         else
             print_warning "Failed to add IPv6 NAT rule (IPv6 NAT might not be supported)"
@@ -838,6 +964,37 @@ configure_iptables() {
 
     # Save iptables rules based on distribution
     save_iptables_rules
+}
+
+# Function to show iptables statistics
+show_iptables_stats() {
+    print_status "iptables Statistics for dnstt"
+    print_status "============================="
+    echo ""
+
+    local interface
+    interface=$(get_primary_interface)
+
+    echo -e "${BLUE}IPv4 INPUT Rules (port $DNSTT_PORT):${NC}"
+    iptables -L INPUT -v -n --line-numbers 2>/dev/null | grep -E "(Chain|pkts|$DNSTT_PORT)" | head -20 || echo "  No rules found"
+    echo ""
+
+    echo -e "${BLUE}IPv4 NAT PREROUTING Rules (DNS redirect):${NC}"
+    iptables -t nat -L PREROUTING -v -n --line-numbers 2>/dev/null | grep -E "(Chain|pkts|53.*$DNSTT_PORT|:$DNSTT_PORT)" | head -20 || echo "  No rules found"
+    echo ""
+
+    # IPv6 stats if available
+    if command -v ip6tables &> /dev/null && [ -f /proc/net/if_inet6 ]; then
+        echo -e "${BLUE}IPv6 INPUT Rules (port $DNSTT_PORT):${NC}"
+        ip6tables -L INPUT -v -n --line-numbers 2>/dev/null | grep -E "(Chain|pkts|$DNSTT_PORT)" | head -20 || echo "  No rules found"
+        echo ""
+
+        echo -e "${BLUE}IPv6 NAT PREROUTING Rules (DNS redirect):${NC}"
+        ip6tables -t nat -L PREROUTING -v -n --line-numbers 2>/dev/null | grep -E "(Chain|pkts|53.*$DNSTT_PORT|:$DNSTT_PORT)" | head -20 || echo "  No rules found"
+        echo ""
+    fi
+
+    echo -e "${YELLOW}Legend: pkts=packets, bytes=total bytes processed${NC}"
 }
 
 # Function to save iptables rules with better error handling
@@ -961,22 +1118,31 @@ detect_ssh_port() {
 setup_dante() {
     print_status "Setting up Dante SOCKS proxy..."
 
-    # Install Dante
-    case $PKG_MANAGER in
-        dnf|yum)
-            $PKG_MANAGER install -y dante-server
-            ;;
-        apt)
-            apt install -y dante-server
-            ;;
-    esac
+    # Check if danted is already installed or if we need to install it
+    if ! command -v danted &> /dev/null && ! command -v sockd &> /dev/null; then
+        if [ "$OFFLINE_MODE" = true ]; then
+            print_error "Dante SOCKS proxy (danted/sockd) not found."
+            print_error "In offline mode, cannot install packages."
+            print_error "Please install dante-server manually and try again."
+            exit 1
+        fi
+
+        # Install Dante
+        case $PKG_MANAGER in
+            dnf|yum)
+                $PKG_MANAGER install -y dante-server
+                ;;
+            apt)
+                apt install -y dante-server
+                ;;
+        esac
+    else
+        print_status "Dante is already installed"
+    fi
 
     # Get the primary network interface for external interface
     local external_interface
-    external_interface=$(ip route | grep default | awk '{print $5}' | head -1)
-    if [[ -z "$external_interface" ]]; then
-        external_interface="eth0"  # fallback
-    fi
+    external_interface=$(get_primary_interface)
 
     # Configure Dante
     cat > /etc/danted.conf << EOF
@@ -1063,7 +1229,7 @@ Wants=network.target
 Type=simple
 User=$DNSTT_USER
 Group=$DNSTT_USER
-ExecStart=${INSTALL_DIR}/dnstt-server -udp :${DNSTT_PORT} -privkey-file ${PRIVATE_KEY_FILE} -mtu ${MTU_VALUE} ${NS_SUBDOMAIN} 127.0.0.1:${target_port}
+ExecStart=${INSTALL_DIR}/dnstt-server -udp :${DNSTT_PORT} -privkey-file ${PRIVATE_KEY_FILE} -mtu ${MTU_VALUE} ${NS_DOMAINS} 127.0.0.1:${target_port}
 Restart=always
 RestartSec=5
 KillMode=mixed
@@ -1174,6 +1340,9 @@ main() {
     # Display final information
     display_final_info
 }
+
+# Parse command line arguments first (before main)
+parse_args "$@"
 
 # Run main function
 main "$@"
